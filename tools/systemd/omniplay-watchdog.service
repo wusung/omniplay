@@ -4,7 +4,7 @@ OnFailure=omniplay-watchdog-fail.service
 
 [Service]
 Type=oneshot
-TimeoutStartSec=120
+TimeoutStartSec=240
 # %h is the home directory; the main tree is %h/Projects/netflix-linux-poc/netflix-linux-poc
 WorkingDirectory=%h/Projects/netflix-linux-poc/netflix-linux-poc
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
