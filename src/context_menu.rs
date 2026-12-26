@@ -2,12 +2,13 @@
 //!
 //! One menu at a time, opened by a right click on a place of the screen, or by the menu key or
 //! Shift+F10 on the focused element. The menu takes all keys and text while it is open; a left or
-//! right press outside it closes it and does not go to the page. Items only call existing functions of the
-//! screen: the screen gets the picked item code back with its own target `T`.
+//! right press outside it closes it and does not go to the page; a change of the window size
+//! closes it too. Items only call existing functions of the screen: the screen gets the picked
+//! item code back with its own target `T`.
 //!
 //! Calls of one frame (the screen does them in this order):
 //! 1. `raw_input_except` in `raw_input_hook` (presses outside, window focus, wheel).
-//! 2. `keys` after the script keys went in, before the page takes keys.
+//! 2. `keys` (and the window size) after the script keys went in, before the page takes keys.
 //! 3. The page: `open` on a right click (`Response::secondary_clicked`) on a place.
 //! 4. `take_key_open`: when true, `open` at the top left of the focused element.
 //! 5. `draw`: the menu, and the item clicked.
@@ -38,6 +39,8 @@ pub enum Reason {
     Esc,
     Outside,
     Focus,
+    /// The window got another size, in any way (edges, maximize, snap, fullscreen).
+    Resize,
 }
 
 impl Reason {
@@ -47,6 +50,7 @@ impl Reason {
             Reason::Esc => "esc",
             Reason::Outside => "outside",
             Reason::Focus => "focus",
+            Reason::Resize => "resize",
         }
     }
 }
@@ -72,6 +76,8 @@ struct Menu<T> {
     at: &'static str,
     items: Vec<Item>,
     rect: Rect,
+    /// The window size when the menu opened.
+    window: Vec2,
     /// The item with the keyboard focus.
     focus: Option<usize>,
     /// First item in view (REQ-UX-054).
@@ -218,7 +224,8 @@ impl<T> Host<T> {
 
     /// The keys of the frame (`ctx.input` events, script keys included). With a menu open all
     /// key and text events are taken: up and down move the keyboard focus, Enter picks the
-    /// focused item, Esc closes. Without a menu and with `can_open`: the menu key and
+    /// focused item, Esc closes. A window size other than at `open` closes the menu (`resize`)
+    /// before any of them. Without a menu and with `can_open`: the menu key and
     /// Shift+F10 are taken for `take_key_open`. Returns the picked item.
     pub fn keys(&mut self, ctx: &egui::Context, can_open: bool) -> Option<(T, &'static str)> {
         if self.menu.is_none() {
@@ -252,6 +259,9 @@ impl<T> Host<T> {
             });
             keys
         });
+        if self.menu.as_ref().is_some_and(|m| m.window != ctx.content_rect().size()) {
+            self.close(Reason::Resize);
+        }
         for k in keys {
             let m = self.menu.as_mut()?;
             match k {
@@ -306,7 +316,7 @@ impl<T> Host<T> {
                 if via_key { "key" } else { "mouse" }
             );
         }
-        self.menu = Some(Menu { at, items, rect, focus: via_key.then_some(0), top: 0, target });
+        self.menu = Some(Menu { at, items, rect, window: ctx.content_rect().size(), focus: via_key.then_some(0), top: 0, target });
         self.wheel = 0.0;
         ctx.request_repaint();
     }
@@ -407,7 +417,7 @@ mod tests {
 
     fn menu(n: usize, h: f32) -> Menu<()> {
         let items = (0..n).map(|_| Item::new("x", "x")).collect();
-        Menu { at: "card", items, rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(188.0, h)), focus: None, top: 0, target: () }
+        Menu { at: "card", items, rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(188.0, h)), window: SCREEN.size(), focus: None, top: 0, target: () }
     }
 
     /// Keys move the focus and stop at the ends; the focus stays in view (REQ-UX-054).
@@ -447,7 +457,7 @@ mod tests {
     }
 
     fn host() -> Host<u8> {
-        let menu = Menu { at: "card", items: vec![Item::new("play", "播放")], rect: Rect::from_min_size(Pos2::new(100.0, 100.0), SIZE), focus: None, top: 0, target: 7 };
+        let menu = Menu { at: "card", items: vec![Item::new("play", "播放")], rect: Rect::from_min_size(Pos2::new(100.0, 100.0), SIZE), window: SCREEN.size(), focus: None, top: 0, target: 7 };
         Host { menu: Some(menu), ..Default::default() }
     }
 
@@ -508,10 +518,13 @@ mod tests {
     }
 
     /// A page that opens the menu on a right click, with a window button in its top right corner.
-    #[derive(Default)]
     struct Page {
         ctx: egui::Context,
         host: Host<u8>,
+        window: Rect,
+        picks: u32,
+        /// Keys that the menu did not take.
+        page_keys: usize,
         t: f64,
         clicks: u32,
         opens: u32,
@@ -520,20 +533,29 @@ mod tests {
 
     const BUTTON: Rect = Rect { min: Pos2::new(1200.0, 0.0), max: Pos2::new(1280.0, 40.0) };
 
+    impl Default for Page {
+        fn default() -> Self {
+            Page { ctx: Default::default(), host: Default::default(), window: SCREEN, picks: 0, page_keys: 0, t: 0.0, clicks: 0, opens: 0, closes: 0 }
+        }
+    }
+
     impl Page {
         fn frame(&mut self, mut events: Vec<Event>) {
             self.t += 0.05;
             self.host.raw_input_except(&mut events, |p| BUTTON.contains(p));
-            let raw = egui::RawInput { screen_rect: Some(SCREEN), time: Some(self.t), events, ..Default::default() };
-            let Page { ctx, host, clicks, opens, closes, .. } = self;
+            let raw = egui::RawInput { screen_rect: Some(self.window), time: Some(self.t), events, ..Default::default() };
+            let Page { ctx, host, window, picks, page_keys, clicks, opens, closes, .. } = self;
+            let window = *window;
             let mut out = ctx.run_ui(raw, |ui| {
-                let page = ui.interact(SCREEN, egui::Id::unique("page"), Sense::click());
+                *picks += u32::from(host.keys(ui.ctx(), true).is_some());
+                *page_keys += ui.input(|i| i.events.iter().filter(|e| matches!(e, Event::Key { .. })).count());
+                let page = ui.interact(window, egui::Id::unique("page"), Sense::click());
                 *clicks += u32::from(page.clicked());
                 *closes += u32::from(ui.interact(BUTTON, egui::Id::unique("close"), Sense::click()).clicked());
                 if page.secondary_clicked() {
                     *opens += 1;
                     let at = page.interact_pointer_pos().unwrap();
-                    host.open(ui.ctx(), "card", vec![Item::new("play", "播放")], at, SCREEN, false, 7);
+                    host.open(ui.ctx(), "card", vec![Item::new("play", "播放")], at, window, false, 7);
                 }
                 host.draw(ui.ctx());
             });
@@ -566,6 +588,30 @@ mod tests {
             assert_eq!(p.click(at, button), closed, "no menu: {at} {button:?}");
             p.host.close(Reason::Esc);
         }
+    }
+
+    /// REQ-UX-073 (5c): the menu stays while the window keeps its size, and closes in the first
+    /// frame with another size, larger or smaller. The keys of that frame pick nothing and do not
+    /// go to the page. A menu opened after it stays.
+    #[test]
+    fn resize_closes() {
+        let card = Pos2::new(100.0, 100.0);
+        let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let mut p = Page::default();
+        p.frame(Vec::new());
+        for size in [Vec2::new(1600.0, 900.0), Vec2::new(1280.0, 720.0), Vec2::new(1280.0, 700.0)] {
+            assert_eq!(p.click(card, PointerButton::Secondary), (0, 1, 0));
+            for _ in 0..5 {
+                p.frame(Vec::new());
+            }
+            p.frame(vec![key(Key::ArrowDown)]);
+            assert!(p.host.is_open(), "same size");
+            p.window = Rect::from_min_size(Pos2::ZERO, size);
+            p.frame(vec![key(Key::Enter)]);
+            assert!(!p.host.is_open(), "{size}");
+            assert_eq!((p.picks, p.page_keys), (0, 0), "{size}");
+        }
+        assert_eq!(Reason::Resize.name(), "resize");
     }
 
     /// The menu key and Shift+F10 open; F10 alone and Ctrl+Shift+F10 do not.
